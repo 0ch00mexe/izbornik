@@ -403,11 +403,11 @@ class OpdsCatalog:
         return res
 
     def search_book(self, book_query: BookQuery, limit: int = 15) -> list[BookCandidate]:
-        """Fast multi-pool OPDS 1.2 search with a hard per-book wall-clock budget."""
+        """Fast multi-pool OPDS 1.2 search with a per-book wall-clock budget."""
         pool: list[BookCandidate] = []
-        deadline = time.monotonic() + 24.0
+        deadline = time.monotonic() + 38.0
 
-        for idx, attempt in enumerate(book_query.title_attempts()[:2]):
+        for idx, attempt in enumerate(book_query.title_attempts()[:3]):
             if idx > 0 and time.monotonic() > deadline:
                 break
             try:
@@ -616,7 +616,7 @@ def build_catalog(
     proxy_url: str = "",
     username: str = "",
     password: str = "",
-    timeout: float = 12.0,
+    timeout: float = 22.0,
     cache: Optional[SearchCache] = None,
 ) -> OpdsCatalog:
     """Create an OPDS 1.2 catalog client bound strictly to the user-supplied URL."""

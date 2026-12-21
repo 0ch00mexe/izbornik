@@ -392,9 +392,8 @@ class HttpClient:
         retries: int = 2,
         max_bytes: int = MAX_TEXT_BYTES,
     ) -> tuple[bytes, str, str]:
-        """GET with Keep-Alive reuse: up to 2 retries on 429/5xx, max 1 retry on timeout."""
+        """GET with Keep-Alive reuse: up to 2 retries on 429/5xx, fail-fast on timeout."""
         last_exc: Optional[Exception] = None
-        timeout_retries = 0
         for attempt in range(retries + 1):
             try:
                 return self._request_once("GET", url, headers=headers, max_bytes=max_bytes)
@@ -404,12 +403,8 @@ class HttpClient:
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 raise
-            except (TimeoutError, socket.timeout) as exc:
-                last_exc = exc
-                if timeout_retries < 1 and attempt < retries:
-                    timeout_retries += 1
-                    time.sleep(1.2)
-                    continue
+            except (TimeoutError, socket.timeout):
+                # Do not burn another full timeout window; a 22s single timeout is faster and more reliable than 12s+12s
                 raise
             except (OSError, http.client.HTTPException) as exc:
                 last_exc = exc

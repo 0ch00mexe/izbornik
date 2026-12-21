@@ -140,16 +140,17 @@ class BookQuery:
         return max(parts, key=len)
 
     def title_attempts(self) -> list[str]:
-        """Title-focused queries first (OPDS book indexes match titles, not 'Title Author')."""
+        """Title-focused queries first (primary title, GPT alt_queries, then local stem/ё variants)."""
         from .relevance import extra_query_variants
 
         raw_attempts: list[str] = []
         if self.title:
             raw_attempts.append(self.title)
-            raw_attempts.extend(extra_query_variants(self.title))
         for alt in self.alt_queries:
             if alt and alt.strip():
                 raw_attempts.append(alt.strip())
+        if self.title:
+            raw_attempts.extend(extra_query_variants(self.title))
         if self.author and self.title:
             raw_attempts.append(f"{self.title} {self.author_surname or self.author}")
         if self.author and not self.title:
