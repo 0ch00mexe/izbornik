@@ -532,7 +532,7 @@ class TestCoreLogic(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as td:
-            clean_cfg = AppConfig(openai_api_key="", catalog_id="gutendex", custom_opds_url="")
+            clean_cfg = AppConfig(openai_api_key="", custom_opds_url="http://localhost:8080/opds")
             win = MainWindow(session_path=Path(td) / "session.json", config=clean_cfg)
             win.input_edit.setPlainText(SAMPLE_MD.strip())
             queries = parse_list_locally(SAMPLE_MD)
@@ -548,7 +548,7 @@ class TestCoreLogic(unittest.TestCase):
                     ],
                     language="en",
                     download_count=48210,
-                    source="Project Gutenberg",
+                    source="OPDS 1.2",
                     summary="Psychological drama set in Saint Petersburg.",
                 ),
                 BookCandidate(
@@ -558,7 +558,7 @@ class TestCoreLogic(unittest.TestCase):
                     formats=[FormatLink(fmt="txt", url="https://example.org/2.txt", size_bytes=210000)],
                     language="en",
                     download_count=3105,
-                    source="Project Gutenberg",
+                    source="OPDS 1.2",
                 ),
             ]
             win._on_row_search_result(0, sample_cands, "MULTI", "Найдено вариантов: 2")

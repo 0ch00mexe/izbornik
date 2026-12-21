@@ -12,7 +12,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from .ai_parser import OpenAIAssistant, parse_list_locally
 from .cache import SearchCache
-from .catalogs import CascadeCatalog, OpdsCatalog, build_catalog
+from .catalogs import OpdsCatalog, build_catalog
 from .downloader import (
     build_target_path,
     convert_ebook_if_needed,
@@ -69,14 +69,6 @@ class AimdConcurrencyGate:
             self._cond.notify_all()
 
 
-def _unwrap_opds(catalog) -> Optional[OpdsCatalog]:
-    if isinstance(catalog, OpdsCatalog):
-        return catalog
-    if isinstance(catalog, CascadeCatalog) and isinstance(catalog.primary, OpdsCatalog):
-        return catalog.primary
-    return None
-
-
 class ParseAndSearchWorker(QThread):
     """Parses arbitrary user text, runs AIMD-throttled cached search, checks disk duplicates, and reranks."""
 
@@ -109,6 +101,7 @@ class ParseAndSearchWorker(QThread):
         self._cancelled = True
 
     def run(self) -> None:
+        catalog: Optional[OpdsCatalog] = None
         try:
             cache = SearchCache()
             if self.resume_rows is not None and self.retry_misses_with_ai:
@@ -160,23 +153,19 @@ class ParseAndSearchWorker(QThread):
                 indices_to_search = list(range(len(queries)))
 
             catalog = build_catalog(
-                catalog_id=self.config.catalog_id,
-                custom_opds_url=self.config.custom_opds_url,
+                opds_url=self.config.custom_opds_url,
                 proxy_url=self.config.proxy_url,
                 username=self.config.custom_opds_username,
                 password=self.config.custom_opds_password,
                 cache=cache,
-                cascade_fallback=self.config.cascade_fallback,
             )
 
-            opds_cat = _unwrap_opds(catalog)
-            if opds_cat is not None:
-                try:
-                    tmpl = opds_cat._discover_search_template()
-                    self.log.emit(f"[OPDS] Шаблон поиска: {sanitize_url_for_log(tmpl or '')}")
-                except Exception as exc:
-                    self.failed.emit(f"Не удалось открыть OPDS-каталог: {exc}")
-                    return
+            try:
+                tmpl = catalog._discover_search_template()
+                self.log.emit(f"[OPDS] Шаблон поиска: {sanitize_url_for_log(tmpl or '')}")
+            except Exception as exc:
+                self.failed.emit(f"Не удалось открыть OPDS-каталог: {exc}")
+                return
 
             self.stage_changed.emit(f"ПОИСК: {catalog.name.upper()}")
             total = len(indices_to_search)
@@ -184,12 +173,8 @@ class ParseAndSearchWorker(QThread):
             completed = 0
             base_dir = Path(self.config.download_dir).expanduser()
 
-            is_custom_opds = self.config.catalog_id == "custom_opds"
-            if is_custom_opds or self.config.request_delay_sec >= 0.8:
-                max_cap = 1
-            else:
-                max_cap = 4
-            gate = AimdConcurrencyGate(initial=min(2, max_cap), min_limit=1, max_limit=max_cap)
+            max_cap = 1
+            gate = AimdConcurrencyGate(initial=1, min_limit=1, max_limit=max_cap)
 
             def _search_one(row_idx: int) -> tuple[int, list[BookCandidate], Optional[Exception]]:
                 if not gate.acquire(lambda: self._cancelled):
@@ -254,8 +239,8 @@ class ParseAndSearchWorker(QThread):
                 self.finished_ok.emit("Поиск остановлен (прогресс сохранён)")
                 return
             _handle_result(r_idx, r_cands, r_err)
-            if opds_cat is not None and opds_cat._books_search_template:
-                self.log.emit(f"[OPDS] Прямой поиск книг: {sanitize_url_for_log(opds_cat._books_search_template)}")
+            if catalog._books_search_template:
+                self.log.emit(f"[OPDS] Прямой поиск книг: {sanitize_url_for_log(catalog._books_search_template)}")
 
             remaining = indices_to_search[1:]
             if remaining and not self._cancelled:
@@ -297,6 +282,9 @@ class ParseAndSearchWorker(QThread):
             self.finished_ok.emit(f"Поиск завершён ({total} поз.)")
         except Exception as exc:
             self.failed.emit(sanitize_url_for_log(str(exc)))
+        finally:
+            if catalog is not None:
+                catalog.http.close()
 
     def _parse_input(self) -> list[BookQuery]:
         if self.config.use_ai_parse and self.config.openai_api_key.strip():
@@ -336,13 +324,11 @@ class SingleReSearchWorker(QThread):
         catalog = None
         try:
             catalog = build_catalog(
-                catalog_id=self.config.catalog_id,
-                custom_opds_url=self.config.custom_opds_url,
+                opds_url=self.config.custom_opds_url,
                 proxy_url=self.config.proxy_url,
                 username=self.config.custom_opds_username,
                 password=self.config.custom_opds_password,
                 cache=SearchCache(),
-                cascade_fallback=self.config.cascade_fallback,
             )
             candidates = catalog.search_book(self.query, limit=15)
             if not candidates:

@@ -1,4 +1,4 @@
-"""Catalog search backends: Gutendex, Open Library, and full OPDS 1.2 (Navigation + Acquisition)."""
+"""Universal OPDS 1.2 Atom XML catalog client (OpenSearch, Navigation Feeds, and Author traversal)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Optional
 from .cache import SearchCache
 from .models import BookCandidate, BookQuery, FormatLink
 from .net import HttpClient, validate_http_url
-from .relevance import author_match_score, norm_text, rank_candidates, score_candidate
+from .relevance import author_match_score, rank_candidates, score_candidate
 
 MIME_TO_FORMAT: dict[str, str] = {
     "application/epub+zip": "epub",
@@ -39,6 +39,7 @@ _DOWNLOADS_TEXT_RE = re.compile(
 )
 _LANG_TEXT_RE = re.compile(r"(?:язык|language|lang)\s*[:=]\s*([a-zа-я]{2,12})", re.I)
 _SERIES_TEXT_RE = re.compile(r"(?:серия|series)\s*[:=]\s*([^\n<;]{2,80})", re.I)
+_UNSAFE_XML_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.I)
 
 
 @dataclass
@@ -104,9 +105,6 @@ def _parse_downloads_from_text(text: str) -> Optional[int]:
     return int(digits) if digits else None
 
 
-_UNSAFE_XML_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.I)
-
-
 def _safe_fromstring(xml_text: str) -> ET.Element:
     """Parse XML safely by rejecting DOCTYPE/ENTITY declarations (blocks XXE & Billion Laughs)."""
     if _UNSAFE_XML_RE.search(xml_text[:4096]):
@@ -123,176 +121,8 @@ def _is_strong_hit(query: BookQuery, candidates: list[BookCandidate]) -> bool:
     return best >= 600
 
 
-class BaseCatalog:
-    name: str = "Catalog"
-
-    def __init__(self, http: HttpClient, cache: Optional[SearchCache] = None) -> None:
-        self.http = http
-        self.cache = cache
-
-    @property
-    def cache_namespace(self) -> str:
-        return self.name.lower()
-
-    def search(self, query: str, limit: int = 15) -> list[BookCandidate]:
-        raise NotImplementedError
-
-    def _cached_search(self, query: str, limit: int = 15) -> list[BookCandidate]:
-        if self.cache is not None:
-            cached = self.cache.get(self.cache_namespace, "title", query)
-            if cached is not None:
-                return cached[:limit]
-        hits = self.search(query, limit=limit)
-        if self.cache is not None:
-            self.cache.put(self.cache_namespace, "title", query, hits)
-        return hits
-
-    def search_book(self, book_query: BookQuery, limit: int = 15) -> list[BookCandidate]:
-        """Multi-pool search across ordered title/alt queries with cache and deterministic ranking."""
-        pool: list[BookCandidate] = []
-        attempts = book_query.title_attempts()
-        for idx, attempt in enumerate(attempts[:3]):
-            try:
-                hits = self._cached_search(attempt, limit=limit)
-            except Exception:
-                if idx == 0 and not pool:
-                    raise
-                continue
-            if hits:
-                pool.extend(hits)
-                if _is_strong_hit(book_query, pool):
-                    break
-        if not pool:
-            return []
-        return rank_candidates(book_query, pool, limit=limit)
-
-
-class GutendexCatalog(BaseCatalog):
-    """Project Gutenberg open catalog via Gutendex JSON API (includes download_count)."""
-
-    name = "Project Gutenberg"
-    BASE_URL = "https://gutendex.com/books"
-
-    def search(self, query: str, limit: int = 15) -> list[BookCandidate]:
-        params = urllib.parse.urlencode({"search": query})
-        url = f"{self.BASE_URL}?{params}"
-        data = self.http.get_json(url)
-        results: list[BookCandidate] = []
-        for item in (data.get("results") or [])[:limit]:
-            authors = []
-            for a in item.get("authors") or []:
-                name = str(a.get("name") or "").strip()
-                if name:
-                    if "," in name:
-                        parts = [p.strip() for p in name.split(",", 1)]
-                        name = f"{parts[1]} {parts[0]}".strip()
-                    authors.append(name)
-
-            formats: list[FormatLink] = []
-            raw_formats = item.get("formats") or {}
-            for mime, link_url in raw_formats.items():
-                if not link_url or link_url.endswith(".zip"):
-                    continue
-                fmt = _normalize_mime_to_format(mime, link_url)
-                if fmt and fmt != "html":
-                    if not any(f.fmt == fmt for f in formats):
-                        formats.append(FormatLink(fmt=fmt, url=link_url, mime=mime))
-
-            if not formats:
-                continue
-
-            langs = item.get("languages") or []
-            lang = langs[0] if langs else ""
-            summaries = item.get("summaries") or []
-            summary = str(summaries[0])[:300] if summaries else ""
-            dl_count = item.get("download_count")
-            book_id = str(item.get("id") or "")
-
-            results.append(
-                BookCandidate(
-                    id=f"gutenberg:{book_id}",
-                    title=str(item.get("title") or "Без названия").strip(),
-                    authors=authors,
-                    formats=formats,
-                    language=lang,
-                    download_count=int(dl_count) if isinstance(dl_count, int) else None,
-                    summary=summary,
-                    source=self.name,
-                    info_url=f"https://www.gutenberg.org/ebooks/{book_id}" if book_id else "",
-                )
-            )
-        results.sort(key=lambda c: c.download_count or 0, reverse=True)
-        return results
-
-
-class OpenLibraryCatalog(BaseCatalog):
-    """Open Library search + Internet Archive public-domain download links."""
-
-    name = "Open Library"
-    SEARCH_URL = "https://openlibrary.org/search.json"
-
-    def search(self, query: str, limit: int = 15) -> list[BookCandidate]:
-        params = urllib.parse.urlencode(
-            {
-                "q": query,
-                "limit": str(limit * 2),
-                "fields": "key,title,author_name,first_publish_year,edition_count,language,ia,has_fulltext,public_scan_b",
-            }
-        )
-        data = self.http.get_json(f"{self.SEARCH_URL}?{params}")
-        results: list[BookCandidate] = []
-        for doc in data.get("docs") or []:
-            if not doc.get("public_scan_b"):
-                continue
-            ia_list = doc.get("ia") or []
-            if not ia_list:
-                continue
-            ia_id = str(ia_list[0]).strip()
-            if not ia_id:
-                continue
-
-            formats = [
-                FormatLink(
-                    fmt="epub",
-                    url=f"https://archive.org/download/{ia_id}/{ia_id}.epub",
-                    mime="application/epub+zip",
-                ),
-                FormatLink(
-                    fmt="pdf",
-                    url=f"https://archive.org/download/{ia_id}/{ia_id}.pdf",
-                    mime="application/pdf",
-                ),
-                FormatLink(
-                    fmt="txt",
-                    url=f"https://archive.org/download/{ia_id}/{ia_id}_djvu.txt",
-                    mime="text/plain",
-                ),
-            ]
-            langs = doc.get("language") or []
-            lang = str(langs[0])[:3] if langs else ""
-            key = str(doc.get("key") or ia_id)
-            editions = doc.get("edition_count")
-
-            results.append(
-                BookCandidate(
-                    id=f"openlibrary:{ia_id}",
-                    title=str(doc.get("title") or "Без названия").strip(),
-                    authors=[str(a).strip() for a in (doc.get("author_name") or [])[:3]],
-                    formats=formats,
-                    language=lang,
-                    edition_count=int(editions) if isinstance(editions, int) else None,
-                    published=str(doc.get("first_publish_year") or ""),
-                    source=self.name,
-                    info_url=f"https://openlibrary.org{key}" if key.startswith("/") else "",
-                )
-            )
-            if len(results) >= limit:
-                break
-        return results
-
-
-class OpdsCatalog(BaseCatalog):
-    """Generic OPDS 1.2 Atom XML catalog client supporting Navigation Feeds, OpenSearch, and Author traversal."""
+class OpdsCatalog:
+    """Strict OPDS 1.2 Atom XML catalog client querying only the user-specified OPDS URL."""
 
     OPDS_HEADERS = {"Accept": "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5"}
 
@@ -303,8 +133,9 @@ class OpdsCatalog(BaseCatalog):
         name: str = "OPDS 1.2",
         cache: Optional[SearchCache] = None,
     ) -> None:
-        super().__init__(http, cache=cache)
         validate_http_url(root_url)
+        self.http = http
+        self.cache = cache
         self.root_url = root_url.strip()
         self.name = name
         self._search_template: Optional[str] = None
@@ -385,7 +216,6 @@ class OpdsCatalog(BaseCatalog):
     def _substitute_template(template: str, query: str) -> str:
         encoded = urllib.parse.quote(query.strip(), safe="")
         url = template.replace("{searchTerms}", encoded)
-        # Strip optional OpenSearch key={param?} pairs cleanly so no dangling '&page=' remains
         url = re.sub(r"[&?][a-zA-Z0-9_.-]+=\{[^}]+\?\}", "", url)
         url = re.sub(r"\{[^}]+\?\}", "", url)
         return url
@@ -440,17 +270,15 @@ class OpdsCatalog(BaseCatalog):
                 current_url = feed.next_url
                 pages += 1
             elif feed.subsections and nav_hops < max_nav_hops:
-                # If this is a search hub, learn both direct Books and Authors templates to cut requests in half
-                if learn_from_query and nav_hops == 0:
-                    if not self._authors_search_template:
-                        a_nav = _pick_nav_entry(
-                            feed.subsections,
-                            prefer_keywords=("searchtype=authors", "поиск автор", "автор", "authors", "author"),
-                        )
-                        if a_nav:
-                            learned_a = self._learn_template(a_nav.href, learn_from_query)
-                            if learned_a:
-                                self._authors_search_template = learned_a
+                if learn_from_query and nav_hops == 0 and not self._authors_search_template:
+                    a_nav = _pick_nav_entry(
+                        feed.subsections,
+                        prefer_keywords=("searchtype=authors", "поиск автор", "автор", "authors", "author"),
+                    )
+                    if a_nav:
+                        learned_a = self._learn_template(a_nav.href, learn_from_query)
+                        if learned_a:
+                            self._authors_search_template = learned_a
 
                 chosen = _pick_nav_entry(
                     feed.subsections,
@@ -497,6 +325,16 @@ class OpdsCatalog(BaseCatalog):
         return self._collect_books_from_url(
             search_url, limit=limit, max_pages=1, max_nav_hops=2, learn_from_query=query
         )
+
+    def _cached_search(self, query: str, limit: int = 20) -> list[BookCandidate]:
+        if self.cache is not None:
+            cached = self.cache.get(self.cache_namespace, "title", query)
+            if cached is not None:
+                return cached[:limit]
+        hits = self.search(query, limit=limit)
+        if self.cache is not None:
+            self.cache.put(self.cache_namespace, "title", query, hits)
+        return hits
 
     def search_by_author(self, author_query: str, limit: int = 40) -> list[BookCandidate]:
         """OPDS 1.2 author bibliography traversal with SQLite cache."""
@@ -623,19 +461,16 @@ def _pick_nav_entry(
 ) -> Optional[OpdsNavEntry]:
     if not entries:
         return None
-    # First pass: prefer entries matching keyword AND not matching avoid_keywords
     for kw in prefer_keywords:
         for entry in entries:
             haystack = f"{entry.title} {entry.href} {entry.content}".lower()
             if kw in haystack and not any(ak in haystack for ak in avoid_keywords):
                 return entry
-    # Second pass: allow any entry matching keyword
     for kw in prefer_keywords:
         for entry in entries:
             haystack = f"{entry.title} {entry.href} {entry.content}".lower()
             if kw in haystack:
                 return entry
-    # Third pass: first entry not matching avoid_keywords
     for entry in entries:
         haystack = f"{entry.title} {entry.href} {entry.content}".lower()
         if not any(ak in haystack for ak in avoid_keywords):
@@ -654,7 +489,6 @@ def parse_opds_feed_full(
     subsections: list[OpdsNavEntry] = []
     next_url: Optional[str] = None
 
-    # Top-level feed pagination links (rel="next")
     for child in root:
         if _local_tag(child.tag) == "link":
             rel = (child.attrib.get("rel") or "").lower()
@@ -725,7 +559,6 @@ def parse_opds_feed_full(
                     info_url = abs_url
 
         if formats:
-            # Enrich missing size/downloads/language/series from OPDS entry content text
             text_size = _parse_size_from_text(raw_content)
             if text_size:
                 for f in formats:
@@ -778,69 +611,18 @@ def _local_tag(tag: str) -> str:
     return tag
 
 
-class CascadeCatalog(BaseCatalog):
-    """Wraps a primary catalog with optional open-library fallback catalogs on MISS."""
-
-    def __init__(self, primary: BaseCatalog, fallbacks: list[BaseCatalog]) -> None:
-        super().__init__(primary.http, cache=primary.cache)
-        self.primary = primary
-        self.fallbacks = fallbacks
-        self.name = f"{primary.name} + резерв"
-
-    def search_book(self, book_query: BookQuery, limit: int = 15) -> list[BookCandidate]:
-        hits = self.primary.search_book(book_query, limit=limit)
-        if hits:
-            return hits
-        # Quick single-attempt fallback so slow external catalogs never stall the queue
-        primary_q = book_query.title or book_query.display_query
-        for fb in self.fallbacks:
-            try:
-                fb_hits = fb._cached_search(primary_q, limit=limit)
-                if fb_hits:
-                    return rank_candidates(book_query, fb_hits, limit=limit)
-            except Exception:
-                continue
-        return []
-
-
 def build_catalog(
-    catalog_id: str,
-    custom_opds_url: str = "",
+    opds_url: str,
     proxy_url: str = "",
     username: str = "",
     password: str = "",
     timeout: float = 12.0,
     cache: Optional[SearchCache] = None,
-    cascade_fallback: bool = False,
-) -> BaseCatalog:
-    """Factory creating the selected catalog backend (with optional SQLite cache and fallback cascade)."""
+) -> OpdsCatalog:
+    """Create an OPDS 1.2 catalog client bound strictly to the user-supplied URL."""
+    url = opds_url.strip()
+    if not url:
+        raise ValueError("Укажите URL OPDS 1.2 каталога")
     http = HttpClient(proxy_url=proxy_url, username=username, password=password, timeout=timeout)
-    primary: BaseCatalog
-    if catalog_id == "gutendex":
-        primary = GutendexCatalog(http, cache=cache)
-    elif catalog_id == "standard_ebooks":
-        primary = OpdsCatalog(
-            http,
-            root_url="https://standardebooks.org/feeds/opds/all",
-            name="Standard Ebooks",
-            cache=cache,
-        )
-    elif catalog_id == "openlibrary":
-        primary = OpenLibraryCatalog(http, cache=cache)
-    elif catalog_id == "custom_opds":
-        if not custom_opds_url.strip():
-            raise ValueError("Укажите URL OPDS-каталога в настройках")
-        primary = OpdsCatalog(http, root_url=custom_opds_url.strip(), name="OPDS 1.2", cache=cache)
-    else:
-        raise ValueError(f"Неизвестный каталог: {catalog_id}")
-
-    if not cascade_fallback:
-        return primary
-
-    open_http = HttpClient(proxy_url=proxy_url, timeout=8.0)
-    fallbacks: list[BaseCatalog] = []
-    if catalog_id != "gutendex":
-        fallbacks.append(GutendexCatalog(open_http, cache=cache))
-    if catalog_id != "openlibrary":
-        fallbacks.append(OpenLibraryCatalog(open_http, cache=cache))
-    return CascadeCatalog(primary, fallbacks) if fallbacks else primary
+    host = urllib.parse.urlparse(url).hostname or "OPDS 1.2"
+    return OpdsCatalog(http, root_url=url, name=host, cache=cache)

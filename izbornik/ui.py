@@ -42,7 +42,6 @@ from .models import (
     APP_DISPLAY_NAME,
     APP_NAME,
     APP_VERSION,
-    BUILTIN_CATALOGS,
     AppConfig,
     BookCandidate,
     BookQuery,
@@ -463,23 +462,19 @@ class MainWindow(QMainWindow):
         div1.setObjectName("Divider")
         left_layout.addWidget(div1)
 
-        cat_lbl = QLabel("КАТАЛОГ ПОИСКА")
+        cat_lbl = QLabel("OPDS 1.2 КАТАЛОГ (URL)")
         cat_lbl.setObjectName("MonoMeta")
         left_layout.addWidget(cat_lbl)
 
-        self.catalog_combo = QComboBox()
-        for preset in BUILTIN_CATALOGS:
-            self.catalog_combo.addItem(preset.name, preset.id)
-        idx = self.catalog_combo.findData(self.config.catalog_id)
-        if idx >= 0:
-            self.catalog_combo.setCurrentIndex(idx)
-        self.catalog_combo.currentIndexChanged.connect(self._on_catalog_changed)
-        left_layout.addWidget(self.catalog_combo)
+        self.opds_url_main = QLineEdit(self.config.custom_opds_url)
+        self.opds_url_main.setPlaceholderText("http://localhost:8080/opds или другой OPDS 1.2 URL")
+        self.opds_url_main.editingFinished.connect(self._on_main_opds_url_changed)
+        left_layout.addWidget(self.opds_url_main)
 
-        self.catalog_desc = QLabel()
-        self.catalog_desc.setObjectName("SecondaryText")
-        self.catalog_desc.setWordWrap(True)
-        left_layout.addWidget(self.catalog_desc)
+        cat_hint = QLabel("Поиск выполняется строго по указанному OPDS 1.2 каталогу.")
+        cat_hint.setObjectName("MonoMeta")
+        cat_hint.setWordWrap(True)
+        left_layout.addWidget(cat_hint)
 
         fmt_row = QHBoxLayout()
         fmt_lbl = QLabel("ФОРМАТ:")
@@ -504,11 +499,6 @@ class MainWindow(QMainWindow):
         self.ai_rerank_cb.setChecked(self.config.use_ai_rerank)
         self.ai_rerank_cb.toggled.connect(self._on_ai_toggles_changed)
         left_layout.addWidget(self.ai_rerank_cb)
-
-        self.cascade_cb = QCheckBox("Каскад открытых библиотек при [MISS]")
-        self.cascade_cb.setChecked(self.config.cascade_fallback)
-        self.cascade_cb.toggled.connect(self._on_ai_toggles_changed)
-        left_layout.addWidget(self.cascade_cb)
 
         search_row = QHBoxLayout()
         self.search_btn = QPushButton("РАЗОБРАТЬ И НАЙТИ →")
@@ -730,8 +720,6 @@ class MainWindow(QMainWindow):
         body_layout.addWidget(splitter, 1)
         outer.addWidget(body, 1)
 
-        self._update_catalog_desc()
-
     # === Theme & Status Helpers ===
 
     def _apply_theme(self, theme: str) -> None:
@@ -753,16 +741,6 @@ class MainWindow(QMainWindow):
         else:
             self.ai_badge.setText("GPT: OFF (LOCAL)")
 
-    def _update_catalog_desc(self) -> None:
-        cid = self.catalog_combo.currentData()
-        preset = next((c for c in BUILTIN_CATALOGS if c.id == cid), None)
-        if preset:
-            extra = ""
-            if cid == "custom_opds":
-                url = self.config.custom_opds_url.strip()
-                extra = f"\nURL: {url}" if url else "\nУкажите URL каталога в окне «НАСТРОЙКИ»."
-            self.catalog_desc.setText(preset.description + extra)
-
     def _append_log(self, msg: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         self.log_output.appendPlainText(f"[{ts}] {msg}")
@@ -774,15 +752,15 @@ class MainWindow(QMainWindow):
 
     # === Config Events ===
 
-    def _on_catalog_changed(self) -> None:
-        self.config.catalog_id = str(self.catalog_combo.currentData() or "gutendex")
-        self.config.save()
-        self._update_catalog_desc()
+    def _on_main_opds_url_changed(self) -> None:
+        new_url = self.opds_url_main.text().strip()
+        if new_url != self.config.custom_opds_url:
+            self.config.custom_opds_url = new_url
+            self.config.save()
 
     def _on_preferred_format_changed(self) -> None:
         self.config.preferred_format = str(self.format_combo.currentData() or "epub")
         self.config.save()
-        # Update format selectors for existing rows
         for idx, row in enumerate(self.rows):
             if row.candidates:
                 self._refresh_row_dropdowns(idx)
@@ -790,7 +768,6 @@ class MainWindow(QMainWindow):
     def _on_ai_toggles_changed(self) -> None:
         self.config.use_ai_parse = self.ai_parse_cb.isChecked()
         self.config.use_ai_rerank = self.ai_rerank_cb.isChecked()
-        self.config.cascade_fallback = self.cascade_cb.isChecked()
         self.config.save()
 
     def _bind_shortcuts(self) -> None:
@@ -845,10 +822,11 @@ class MainWindow(QMainWindow):
         self.config.save()
 
     def _open_settings(self) -> None:
+        self._on_main_opds_url_changed()
         dlg = SettingsDialog(self.config, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.opds_url_main.setText(self.config.custom_opds_url)
             self._refresh_header_status()
-            self._update_catalog_desc()
             self._append_log("[OK] Настройки сохранены")
 
     def _open_text_file(self) -> None:
@@ -1000,13 +978,14 @@ class MainWindow(QMainWindow):
         if not raw_text:
             QMessageBox.information(self, "Пустой список", "Вставьте список книг или откройте .md / .txt файл.")
             return
-        if self.config.catalog_id == "custom_opds" and not self.config.custom_opds_url.strip():
+        self._on_main_opds_url_changed()
+        if not self.config.custom_opds_url.strip():
             QMessageBox.information(
                 self,
                 "Не задан OPDS URL",
-                "Для своего OPDS-каталога укажите URL в окне «НАСТРОЙКИ».",
+                "Укажите URL вашего OPDS 1.2 каталога в поле слева (например, http://localhost:8080/opds).",
             )
-            self._open_settings()
+            self.opds_url_main.setFocus()
             return
 
         self.rows.clear()
@@ -1026,6 +1005,11 @@ class MainWindow(QMainWindow):
     def _resume_pending_search(self) -> None:
         if not self.rows:
             return
+        self._on_main_opds_url_changed()
+        if not self.config.custom_opds_url.strip():
+            QMessageBox.information(self, "Не задан OPDS URL", "Укажите URL OPDS 1.2 каталога.")
+            self.opds_url_main.setFocus()
+            return
         pending = sum(1 for r in self.rows if r.status in ("WAIT", "SEARCH", "ERR"))
         if pending == 0:
             return
@@ -1042,6 +1026,11 @@ class MainWindow(QMainWindow):
 
     def _retry_misses_with_ai(self) -> None:
         if not self.rows:
+            return
+        self._on_main_opds_url_changed()
+        if not self.config.custom_opds_url.strip():
+            QMessageBox.information(self, "Не задан OPDS URL", "Укажите URL OPDS 1.2 каталога.")
+            self.opds_url_main.setFocus()
             return
         missed = sum(1 for r in self.rows if r.status == "MISS")
         if missed == 0:
@@ -1329,6 +1318,11 @@ class MainWindow(QMainWindow):
             text=row.query.display_query,
         )
         if not ok or not text.strip():
+            return
+        self._on_main_opds_url_changed()
+        if not self.config.custom_opds_url.strip():
+            QMessageBox.information(self, "Не задан OPDS URL", "Укажите URL OPDS 1.2 каталога.")
+            self.opds_url_main.setFocus()
             return
 
         author, title = _split_author_title(text.strip())

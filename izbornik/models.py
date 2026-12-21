@@ -189,49 +189,6 @@ class BookRowState:
 
 
 @dataclass
-class CatalogPreset:
-    """Catalog source definition."""
-
-    id: str
-    name: str
-    kind: str  # gutendex, standard_ebooks, openlibrary, opds
-    url: str
-    description: str = ""
-
-
-BUILTIN_CATALOGS: list[CatalogPreset] = [
-    CatalogPreset(
-        id="gutendex",
-        name="Project Gutenberg (Gutendex)",
-        kind="gutendex",
-        url="https://gutendex.com/books",
-        description="Открытая библиотека (70 000+ книг, есть счётчик скачиваний, EPUB/TXT)",
-    ),
-    CatalogPreset(
-        id="standard_ebooks",
-        name="Standard Ebooks (OPDS 1.2)",
-        kind="opds",
-        url="https://standardebooks.org/feeds/opds/all",
-        description="Выверенные издания в общественном достоянии (OPDS 1.2, EPUB)",
-    ),
-    CatalogPreset(
-        id="openlibrary",
-        name="Open Library (Internet Archive)",
-        kind="openlibrary",
-        url="https://openlibrary.org/search.json",
-        description="Международный каталог открытых изданий (EPUB/PDF/TXT, число изданий)",
-    ),
-    CatalogPreset(
-        id="custom_opds",
-        name="Свой OPDS 1.2 каталог (Calibre / Kavita / URL)",
-        kind="opds",
-        url="",
-        description="Любой стандартный OPDS 1.2 каталог или локальный сервер Calibre/Kavita",
-    ),
-]
-
-
-@dataclass
 class AppConfig:
     """User configuration persisted locally."""
 
@@ -241,9 +198,7 @@ class AppConfig:
     openai_model: str = "gpt-6-luna"
     use_ai_parse: bool = True
     use_ai_rerank: bool = True
-    cascade_fallback: bool = False
     auto_convert_calibre: bool = False
-    catalog_id: str = "gutendex"
     custom_opds_url: str = ""
     custom_opds_username: str = ""
     custom_opds_password: str = ""
