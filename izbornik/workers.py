@@ -333,6 +333,7 @@ class SingleReSearchWorker(QThread):
         self.config = config
 
     def run(self) -> None:
+        catalog = None
         try:
             catalog = build_catalog(
                 catalog_id=self.config.catalog_id,
@@ -357,6 +358,9 @@ class SingleReSearchWorker(QThread):
                 )
         except Exception as exc:
             self.done.emit(self.row_idx, [], "ERR", sanitize_url_for_log(str(exc))[:120])
+        finally:
+            if catalog is not None:
+                catalog.http.close()
 
 
 class BatchDownloadWorker(QThread):
@@ -392,85 +396,88 @@ class BatchDownloadWorker(QThread):
         err_count = 0
         total_bytes = 0
 
-        for idx, (row_idx, row) in enumerate(self.tasks):
-            if self._cancelled:
-                self.log.emit("[WARN] Загрузка остановлена пользователем")
-                break
+        try:
+            for idx, (row_idx, row) in enumerate(self.tasks):
+                if self._cancelled:
+                    self.log.emit("[WARN] Загрузка остановлена пользователем")
+                    break
 
-            cand = row.selected_candidate
-            if not cand:
-                err_count += 1
-                done += 1
-                self.row_status.emit(row_idx, "ERR", "Не выбрано издание", "")
-                self.progress.emit(done, total, total_bytes)
-                continue
+                cand = row.selected_candidate
+                if not cand:
+                    err_count += 1
+                    done += 1
+                    self.row_status.emit(row_idx, "ERR", "Не выбрано издание", "")
+                    self.progress.emit(done, total, total_bytes)
+                    continue
 
-            pref = row.selected_format if row.selected_format != "auto" else self.config.preferred_format
-            link = cand.best_link(pref)
-            if not link:
-                err_count += 1
-                done += 1
-                self.row_status.emit(row_idx, "ERR", "Нет доступного файла", "")
-                self.progress.emit(done, total, total_bytes)
-                continue
+                pref = row.selected_format if row.selected_format != "auto" else self.config.preferred_format
+                link = cand.best_link(pref)
+                if not link:
+                    err_count += 1
+                    done += 1
+                    self.row_status.emit(row_idx, "ERR", "Нет доступного файла", "")
+                    self.progress.emit(done, total, total_bytes)
+                    continue
 
-            dest_path = build_target_path(
-                base_dir=base_dir,
-                candidate=cand,
-                link=link,
-                organize_by_author=self.config.organize_by_author,
-            )
-            self.row_status.emit(row_idx, "DL", f"Загрузка ({link.fmt.upper()})...", "")
-            self.log.emit(f"[DL] {cand.title} [{link.fmt.upper()}] -> {dest_path.name}")
-
-            try:
-                written = http.download_file(
-                    url=link.url,
-                    dest_path=dest_path,
-                    expected_format=link.fmt,
-                    cancel_check=lambda: self._cancelled,
-                    validator=validate_ebook_file,
+                dest_path = build_target_path(
+                    base_dir=base_dir,
+                    candidate=cand,
+                    link=link,
+                    organize_by_author=self.config.organize_by_author,
                 )
-                final_path = dest_path
-                final_fmt = link.fmt.upper()
-                if (
-                    self.config.auto_convert_calibre
-                    and self.config.preferred_format != "auto"
-                    and link.fmt.lower() != self.config.preferred_format.lower()
-                ):
-                    self.row_status.emit(
-                        row_idx, "DL", f"Конвертация -> {self.config.preferred_format.upper()}...", ""
+                self.row_status.emit(row_idx, "DL", f"Загрузка ({link.fmt.upper()})...", "")
+                self.log.emit(f"[DL] {cand.title} [{link.fmt.upper()}] -> {dest_path.name}")
+
+                try:
+                    written = http.download_file(
+                        url=link.url,
+                        dest_path=dest_path,
+                        expected_format=link.fmt,
+                        cancel_check=lambda: self._cancelled,
+                        validator=validate_ebook_file,
                     )
-                    converted = convert_ebook_if_needed(dest_path, self.config.preferred_format)
-                    if converted is not None:
-                        final_path = converted
-                        final_fmt = f"{link.fmt.upper()}->{self.config.preferred_format.upper()}"
-                        self.log.emit(f"[CONV] {dest_path.name} -> {converted.name}")
+                    final_path = dest_path
+                    final_fmt = link.fmt.upper()
+                    if (
+                        self.config.auto_convert_calibre
+                        and self.config.preferred_format != "auto"
+                        and link.fmt.lower() != self.config.preferred_format.lower()
+                    ):
+                        self.row_status.emit(
+                            row_idx, "DL", f"Конвертация -> {self.config.preferred_format.upper()}...", ""
+                        )
+                        converted = convert_ebook_if_needed(dest_path, self.config.preferred_format)
+                        if converted is not None:
+                            final_path = converted
+                            final_fmt = f"{link.fmt.upper()}->{self.config.preferred_format.upper()}"
+                            self.log.emit(f"[CONV] {dest_path.name} -> {converted.name}")
 
-                total_bytes += written
-                ok_count += 1
-                size_kb = written / 1024
-                self.row_status.emit(
-                    row_idx,
-                    "DONE",
-                    f"{final_fmt} · {size_kb:.0f} KB",
-                    str(final_path),
-                )
-                self.log.emit(f"[DONE] {final_path.name} ({size_kb:.0f} KB)")
-            except InterruptedError:
-                self.row_status.emit(row_idx, "OK", "Отменено", "")
-                break
-            except Exception as exc:
-                err_count += 1
-                msg = sanitize_url_for_log(str(exc))
-                self.row_status.emit(row_idx, "ERR", msg[:110], "")
-                self.log.emit(f"[ERR] {cand.title}: {msg}")
+                    total_bytes += written
+                    ok_count += 1
+                    size_kb = written / 1024
+                    self.row_status.emit(
+                        row_idx,
+                        "DONE",
+                        f"{final_fmt} · {size_kb:.0f} KB",
+                        str(final_path),
+                    )
+                    self.log.emit(f"[DONE] {final_path.name} ({size_kb:.0f} KB)")
+                except InterruptedError:
+                    self.row_status.emit(row_idx, "OK", "Отменено", "")
+                    break
+                except Exception as exc:
+                    err_count += 1
+                    msg = sanitize_url_for_log(str(exc))
+                    self.row_status.emit(row_idx, "ERR", msg[:110], "")
+                    self.log.emit(f"[ERR] {cand.title}: {msg}")
 
-            done += 1
-            self.progress.emit(done, total, total_bytes)
+                done += 1
+                self.progress.emit(done, total, total_bytes)
 
-            if idx < total - 1 and self.config.request_delay_sec > 0 and not self._cancelled:
-                time.sleep(min(self.config.request_delay_sec, 1.0))
+                if idx < total - 1 and self.config.request_delay_sec > 0 and not self._cancelled:
+                    time.sleep(min(self.config.request_delay_sec, 1.0))
+        finally:
+            http.close()
 
         summary = f"Загружено: {ok_count} / {total}" + (f", ошибок: {err_count}" if err_count else "")
         self.finished_ok.emit(ok_count, err_count, summary)

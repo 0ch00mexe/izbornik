@@ -347,6 +347,8 @@ class MainWindow(QMainWindow):
         self._search_worker: Optional[ParseAndSearchWorker] = None
         self._dl_worker: Optional[BatchDownloadWorker] = None
         self._single_workers: list[SingleReSearchWorker] = []
+        self._search_active = False
+        self._dl_active = False
         self._restoring_session = False
 
         self._save_timer = QTimer(self)
@@ -978,12 +980,22 @@ class MainWindow(QMainWindow):
         if self._dl_worker and self._dl_worker.isRunning():
             self._dl_worker.cancel()
             self._dl_worker.wait(1500)
+        for sw in list(self._single_workers):
+            if sw.isRunning():
+                sw.wait(800)
         self._flush_session()
         super().closeEvent(event)
 
     # === Parse & Search Pipeline ===
 
     def _start_parse_and_search(self) -> None:
+        if self._dl_active:
+            QMessageBox.information(
+                self,
+                "Идёт загрузка",
+                "Дождитесь окончания текущей загрузки или нажмите «ОТМЕНА» перед запуском нового списка.",
+            )
+            return
         raw_text = self.input_edit.toPlainText().strip()
         if not raw_text:
             QMessageBox.information(self, "Пустой список", "Вставьте список книг или откройте .md / .txt файл.")
@@ -999,9 +1011,11 @@ class MainWindow(QMainWindow):
 
         self.rows.clear()
         self.table.setRowCount(0)
+        self._search_active = True
         self._update_counts()
         self.search_btn.setEnabled(False)
         self.resume_search_btn.setVisible(False)
+        self.ai_retry_miss_btn.setVisible(False)
         self.stop_search_btn.setVisible(True)
         self.download_btn.setEnabled(False)
         self.progress_bar.setRange(0, 0)  # indeterminate during parse
@@ -1048,6 +1062,7 @@ class MainWindow(QMainWindow):
         )
 
     def _launch_search_worker(self, worker: ParseAndSearchWorker) -> None:
+        self._search_active = True
         self._search_worker = worker
         self._search_worker.log.connect(self._append_log)
         self._search_worker.stage_changed.connect(self._on_stage_changed)
@@ -1241,10 +1256,7 @@ class MainWindow(QMainWindow):
             for f in cand.formats:
                 if f.fmt not in seen:
                     seen.append(f.fmt)
-                    label = f.fmt.upper()
-                    if f.size_label():
-                        label = f"{label}"
-                    fmt_combo.addItem(label, f.fmt)
+                    fmt_combo.addItem(f.fmt.upper(), f.fmt)
             best = cand.best_link(self.config.preferred_format)
             target_fmt = best.fmt if best else seen[0]
             pos = fmt_combo.findData(target_fmt)
@@ -1284,6 +1296,7 @@ class MainWindow(QMainWindow):
         self.progress_meta.setText(f"ПОИСК: {current:02d} / {total:02d}")
 
     def _on_search_finished(self, summary: str) -> None:
+        self._search_active = False
         self.search_btn.setEnabled(True)
         self.stop_search_btn.setVisible(False)
         self.progress_meta.setText(summary.upper())
@@ -1293,12 +1306,14 @@ class MainWindow(QMainWindow):
             self.table.selectRow(0)
 
     def _on_search_failed(self, error: str) -> None:
+        self._search_active = False
         self.search_btn.setEnabled(True)
         self.stop_search_btn.setVisible(False)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_meta.setText("ОШИБКА ПОИСКА")
         self._append_log(f"[ERR] {error}")
+        self._update_counts()
         QMessageBox.warning(self, "Ошибка", error)
 
     # === Single Row Re-Search ===
@@ -1405,8 +1420,8 @@ class MainWindow(QMainWindow):
         self._filter_buttons["ERR"].setText(f"ERR ({err_cnt})")
         self._filter_buttons["DONE"].setText(f"СКАЧАНЫ ({done})")
 
-        search_busy = bool(self._search_worker and self._search_worker.isRunning())
-        dl_busy = bool(self._dl_worker and self._dl_worker.isRunning())
+        search_busy = self._search_active
+        dl_busy = self._dl_active
         # Allow downloading already-found books in parallel even while a large search is running
         self.download_btn.setEnabled(selected > 0 and not dl_busy)
         if done > 0 and selected > 0:
@@ -1428,6 +1443,7 @@ class MainWindow(QMainWindow):
         if not tasks:
             return
 
+        self._dl_active = True
         self.download_btn.setEnabled(False)
         self.cancel_dl_btn.setVisible(True)
         self.progress_bar.setRange(0, len(tasks))
@@ -1478,6 +1494,7 @@ class MainWindow(QMainWindow):
         self.progress_meta.setText(f"ЗАГРУЗКА: {done:02d} / {total:02d} · {mb:.2f} MB")
 
     def _on_dl_finished(self, ok_count: int, err_count: int, summary: str) -> None:
+        self._dl_active = False
         self.cancel_dl_btn.setVisible(False)
         self.progress_meta.setText(summary.upper())
         self._append_log(f"[OK] {summary}")
