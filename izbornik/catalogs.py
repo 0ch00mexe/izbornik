@@ -540,10 +540,12 @@ class OpdsCatalog(BaseCatalog):
         scored_authors: list[tuple[int, OpdsNavEntry]] = []
         for entry in authors_feed.subsections[:20]:
             sc, hit = author_match_score(author_query, entry.title)
-            if hit:
+            if hit and sc >= 45:
                 scored_authors.append((sc, entry))
         if not scored_authors:
-            scored_authors = [(1, authors_feed.subsections[0])]
+            if self.cache is not None:
+                self.cache.put(self.cache_namespace, "author", author_query, [])
+            return []
         scored_authors.sort(key=lambda x: x[0], reverse=True)
 
         collected: list[BookCandidate] = []

@@ -109,7 +109,7 @@ class SearchCache:
         return sqlite3.connect(str(self.db_path), timeout=5.0)
 
     def get(self, namespace: str, kind: str, query: str) -> Optional[list[BookCandidate]]:
-        key = f"{namespace}|{kind}|{query.strip().lower()}"
+        key = f"v2|{namespace}|{kind}|{query.strip().lower()}"
         now = time.time()
         with self._lock:
             try:
@@ -137,7 +137,7 @@ class SearchCache:
         candidates: list[BookCandidate],
         ttl_sec: Optional[int] = None,
     ) -> None:
-        key = f"{namespace}|{kind}|{query.strip().lower()}"
+        key = f"v2|{namespace}|{kind}|{query.strip().lower()}"
         ttl = ttl_sec if ttl_sec is not None else (HIT_TTL_SEC if candidates else EMPTY_TTL_SEC)
         expires_at = time.time() + ttl
         payload = _serialize_candidates(candidates)

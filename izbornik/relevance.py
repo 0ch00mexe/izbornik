@@ -11,6 +11,24 @@ _PUNCT_RE = re.compile(r"[«»\"'!.,?;:()\[\]{}—–\-_/\\]+")
 _SPACE_RE = re.compile(r"\s+")
 _DOUBLE_CONSONANT_RE = re.compile(r"([бвгджзклмнпрстфхцчшщbcdfghjklmnpqrstvwxz])\1", re.I)
 
+MIN_ACCEPT_SCORE = 55
+
+_CYR_TO_LAT: dict[str, str] = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+
+
+def translit_to_lat(text: str) -> str:
+    """Fold Cyrillic characters to Latin for cross-script author matching (e.g. Перл <-> Pearl)."""
+    out = []
+    for ch in norm_text(text):
+        out.append(_CYR_TO_LAT.get(ch, ch))
+    return "".join(out)
+
 STOP_WORDS: frozenset[str] = frozenset(
     {
         "и",
@@ -115,7 +133,7 @@ def extra_query_variants(title: str) -> list[str]:
 
 
 def author_match_score(wanted_author: str, candidate_author: str) -> tuple[int, bool]:
-    """Score author alignment handling 'Leo Tolstoy' vs 'Tolstoy Lev Nikolaevich'."""
+    """Score author alignment handling 'Leo Tolstoy' vs 'Tolstoy Lev Nikolaevich' and RU<->EN scripts."""
     wa = norm_text(wanted_author)
     ca = norm_text(candidate_author)
     if not wa or not ca:
@@ -128,12 +146,17 @@ def author_match_score(wanted_author: str, candidate_author: str) -> tuple[int, 
     if not w_tokens or not c_tokens:
         return 0, False
 
+    w_lat = [translit_to_lat(t) for t in w_tokens]
+    c_lat = [translit_to_lat(t) for t in c_tokens]
+
     exact_hits = 0
     fuzzy_hits = 0
-    for wt in w_tokens:
+    for wt, wtl in zip(w_tokens, w_lat):
         if any(wt in ct or ct in wt for ct in c_tokens):
             exact_hits += 1
         elif any(similarity(wt, ct) >= 0.78 for ct in c_tokens):
+            fuzzy_hits += 1
+        elif len(wtl) >= 4 and any(wtl in ctl or ctl in wtl or similarity(wtl, ctl) >= 0.75 for ctl in c_lat):
             fuzzy_hits += 1
 
     total_hits = exact_hits + fuzzy_hits
@@ -141,9 +164,12 @@ def author_match_score(wanted_author: str, candidate_author: str) -> tuple[int, 
         return 0, False
     if total_hits == len(w_tokens):
         return (70 if exact_hits == len(w_tokens) else 55), True
-    # Matching surname alone (usually longest token) is still a strong author signal
     longest = max(w_tokens, key=len)
-    if len(longest) >= 4 and any(longest in ct or similarity(longest, ct) >= 0.8 for ct in c_tokens):
+    longest_l = translit_to_lat(longest)
+    if len(longest) >= 4 and (
+        any(longest in ct or similarity(longest, ct) >= 0.8 for ct in c_tokens)
+        or any(longest_l in ctl or similarity(longest_l, ctl) >= 0.75 for ctl in c_lat)
+    ):
         return 50, True
     return total_hits * 10, True
 
@@ -182,11 +208,11 @@ def score_candidate(query: BookQuery, candidate: BookCandidate) -> int:
                         if fuzzy_w > 0:
                             title_score += 260 * min(fuzzy_w, 2)
 
-    # Also check alt_queries in case user wrote translated or original title
+    # Also check alt_queries in case user wrote translated or original title (skip tiny generic words)
     if title_score < 600 and ct:
         for alt in query.alt_queries:
             na = norm_text(alt)
-            if not na or na == pt:
+            if not na or na == pt or len(na) < 5:
                 continue
             if ct == na:
                 title_score = max(title_score, 900)
@@ -206,6 +232,12 @@ def score_candidate(query: BookQuery, candidate: BookCandidate) -> int:
         # Wrong-author penalty: suppresses biographies/criticisms about an author
         if not author_matched and title_score > 15:
             title_score = 15
+    elif title_score == 0 and query.title.strip():
+        # Author-only query placed into title (e.g. "Иван Ефремов")
+        a_score, a_hit = author_match_score(query.title, candidate.author_display)
+        if a_hit:
+            author_score = a_score
+            author_matched = True
 
     # Series bonus
     series_score = 0
@@ -235,11 +267,14 @@ def rank_candidates(
     query: BookQuery,
     candidates: Iterable[BookCandidate],
     limit: int = 15,
+    min_score: int = MIN_ACCEPT_SCORE,
 ) -> list[BookCandidate]:
-    """Deduplicate and sort candidates by relevance, then download count / editions."""
+    """Deduplicate, filter out irrelevant noise below min_score, and sort best-first."""
     pool: dict[str, tuple[BookCandidate, int]] = {}
     for cand in candidates:
         sc = score_candidate(query, cand)
+        if sc < min_score:
+            continue
         key = candidate_dedup_key(cand)
         prev = pool.get(key)
         if prev is None or sc > prev[1]:

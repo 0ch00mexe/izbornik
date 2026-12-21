@@ -361,7 +361,9 @@ class HttpClient:
                     self._drop_conn(key)
                 else:
                     self._touch_conn(key)
-                err_text = err_raw.decode("utf-8", errors="replace").strip()[:300]
+                err_text = err_raw.decode("utf-8", errors="replace")
+                err_text = re.sub(r"<[^>]+>", " ", err_text)
+                err_text = re.sub(r"\s+", " ", err_text).strip()[:160]
                 raise HttpError(status, resp.reason, err_text)
 
             chunks: list[bytes] = []
@@ -387,21 +389,29 @@ class HttpClient:
         self,
         url: str,
         headers: Optional[dict[str, str]] = None,
-        retries: int = 1,
+        retries: int = 2,
         max_bytes: int = MAX_TEXT_BYTES,
     ) -> tuple[bytes, str, str]:
-        """GET with Keep-Alive reuse and polite backoff on 429/5xx/timeouts."""
+        """GET with Keep-Alive reuse: up to 2 retries on 429/5xx, max 1 retry on timeout."""
         last_exc: Optional[Exception] = None
+        timeout_retries = 0
         for attempt in range(retries + 1):
             try:
                 return self._request_once("GET", url, headers=headers, max_bytes=max_bytes)
             except HttpError as exc:
                 last_exc = exc
                 if exc.status in RETRYABLE_HTTP_CODES and attempt < retries:
-                    time.sleep(1.2 * (attempt + 1))
+                    time.sleep(1.5 * (attempt + 1))
                     continue
                 raise
-            except (TimeoutError, socket.timeout, OSError, http.client.HTTPException) as exc:
+            except (TimeoutError, socket.timeout) as exc:
+                last_exc = exc
+                if timeout_retries < 1 and attempt < retries:
+                    timeout_retries += 1
+                    time.sleep(1.2)
+                    continue
+                raise
+            except (OSError, http.client.HTTPException) as exc:
                 last_exc = exc
                 if attempt < retries:
                     time.sleep(1.2 * (attempt + 1))

@@ -185,10 +185,8 @@ class ParseAndSearchWorker(QThread):
             base_dir = Path(self.config.download_dir).expanduser()
 
             is_custom_opds = self.config.catalog_id == "custom_opds"
-            if self.config.request_delay_sec >= 0.8:
+            if is_custom_opds or self.config.request_delay_sec >= 0.8:
                 max_cap = 1
-            elif is_custom_opds:
-                max_cap = 2
             else:
                 max_cap = 4
             gate = AimdConcurrencyGate(initial=min(2, max_cap), min_limit=1, max_limit=max_cap)

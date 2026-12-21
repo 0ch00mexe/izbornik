@@ -300,8 +300,28 @@ class TestCoreLogic(unittest.TestCase):
             formats=[FormatLink(fmt="epub", url="https://example.org/2.epub")],
         )
         ranked = rank_candidates(q, [wrong_author_book, right_book])
+        self.assertEqual(len(ranked), 1)
         self.assertEqual(ranked[0].id, "1")
         self.assertGreater(score_candidate(q, right_book), score_candidate(q, wrong_author_book))
+
+        # Unrelated noise must be dropped below MIN_ACCEPT_SCORE (no false-positive [OK])
+        q_pearl = BookQuery(raw_line="x", title="Книга Почему", author="Джуда Перл", alt_queries=["The Book of Why"])
+        noise = BookCandidate(
+            id="noise",
+            title="Новая книга о сыроедении, или Почему коровы хищники",
+            authors=["Другой Автор"],
+            formats=[FormatLink(fmt="epub", url="https://example.org/n.epub")],
+        )
+        self.assertEqual(rank_candidates(q_pearl, [noise]), [])
+
+        # Cross-script transliterated author match (Джуда Перл <-> Judea Pearl)
+        real_en = BookCandidate(
+            id="pearl",
+            title="The Book of Why",
+            authors=["Judea Pearl"],
+            formats=[FormatLink(fmt="epub", url="https://example.org/p.epub")],
+        )
+        self.assertEqual([c.id for c in rank_candidates(q_pearl, [noise, real_en])], ["pearl"])
 
     def test_opds_navigation_feed_and_author_fallback(self) -> None:
         root_xml = """<?xml version="1.0" encoding="utf-8"?>

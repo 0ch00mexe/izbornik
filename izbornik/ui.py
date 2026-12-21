@@ -35,7 +35,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .ai_parser import OpenAIAssistant
+from .ai_parser import OpenAIAssistant, _split_author_title
 from .cache import SearchCache
 from .downloader import export_markdown_report, export_unresolved_report, has_calibre_converter
 from .models import (
@@ -1316,7 +1316,8 @@ class MainWindow(QMainWindow):
         if not ok or not text.strip():
             return
 
-        new_q = BookQuery(raw_line=row.query.raw_line, title=text.strip())
+        author, title = _split_author_title(text.strip())
+        new_q = BookQuery(raw_line=row.query.raw_line, title=title, author=author)
         row.query = new_q
         q_item = self.table.item(row_idx, 2)
         if q_item:
