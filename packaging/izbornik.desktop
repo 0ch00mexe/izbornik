@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Изборник
+GenericName=Пакетный сборщик книг (OPDS 1.2)
+Comment=Локальный поиск и пакетная загрузка книг по списку (Markdown/TXT + ИИ-подбор) из OPDS 1.2 и открытых библиотек
+Exec=izbornik
+Icon=izbornik
+Terminal=false
+Categories=Network;Office;Utility;
+Keywords=izbornik;изборник;opds;books;книги;epub;fb2;library;библиотека;calibre;
+StartupNotify=true
+StartupWMClass=izbornik

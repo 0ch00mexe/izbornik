@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONPATH="${HOME}/.local/share/izbornik${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m izbornik.main "$@"

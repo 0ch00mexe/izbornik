@@ -1,0 +1,258 @@
+"""Deterministic relevance scoring, Cyrillic normalization, and fuzzy Levenshtein matching."""
+
+from __future__ import annotations
+
+import re
+from typing import Iterable
+
+from .models import BookCandidate, BookQuery
+
+_PUNCT_RE = re.compile(r"[«»\"'!.,?;:()\[\]{}—–\-_/\\]+")
+_SPACE_RE = re.compile(r"\s+")
+_DOUBLE_CONSONANT_RE = re.compile(r"([бвгджзклмнпрстфхцчшщbcdfghjklmnpqrstvwxz])\1", re.I)
+
+STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "и",
+        "в",
+        "во",
+        "на",
+        "с",
+        "со",
+        "к",
+        "ко",
+        "по",
+        "о",
+        "об",
+        "от",
+        "до",
+        "из",
+        "у",
+        "за",
+        "над",
+        "под",
+        "для",
+        "не",
+        "ни",
+        "the",
+        "a",
+        "an",
+        "of",
+        "and",
+        "in",
+        "on",
+        "to",
+        "for",
+    }
+)
+
+
+def norm_text(text: str) -> str:
+    """Lowercase, fold ё->е, strip punctuation, collapse spaces."""
+    s = text.lower().replace("ё", "е")
+    s = _PUNCT_RE.sub(" ", s)
+    return _SPACE_RE.sub(" ", s).strip()
+
+
+def levenshtein(a: str, b: str) -> int:
+    m, n = len(a), len(b)
+    if not m:
+        return n
+    if not n:
+        return m
+    prev = list(range(n + 1))
+    curr = [0] * (n + 1)
+    for i in range(1, m + 1):
+        curr[0] = i
+        ca = a[i - 1]
+        for j in range(1, n + 1):
+            cost = 0 if ca == b[j - 1] else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev, curr = curr, prev
+    return prev[n]
+
+
+def similarity(a: str, b: str) -> float:
+    max_len = max(len(a), len(b))
+    return 1.0 - (levenshtein(a, b) / max_len) if max_len else 1.0
+
+
+def extra_query_variants(title: str) -> list[str]:
+    """Generate selective fallback query variants (ё->е, collapsed double consonants, short stem)."""
+    variants: list[str] = []
+    clean = title.strip()
+    if not clean:
+        return variants
+
+    # 1. Fold ё -> е if present (some strict catalogs distinguish them)
+    if "ё" in clean or "Ё" in clean:
+        variants.append(clean.replace("ё", "е").replace("Ё", "Е"))
+
+    # 2. Strip subtitle after ':' or ' — ' or '.'
+    for sep in (":", " — ", " - ", ". "):
+        if sep in clean:
+            head = clean.split(sep, 1)[0].strip()
+            if len(head) >= 4 and head.lower() != clean.lower():
+                variants.append(head)
+            break
+
+    # 3. Collapse double consonants for multi-word titles (common remembered typo)
+    normed = norm_text(clean)
+    if len(normed.split()) >= 2:
+        collapsed = _DOUBLE_CONSONANT_RE.sub(r"\1", normed)
+        if collapsed != normed:
+            variants.append(collapsed)
+
+    # Deduplicate preserving order
+    seen = {clean.lower()}
+    out: list[str] = []
+    for v in variants:
+        k = v.lower().strip()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(v.strip())
+    return out[:3]
+
+
+def author_match_score(wanted_author: str, candidate_author: str) -> tuple[int, bool]:
+    """Score author alignment handling 'Leo Tolstoy' vs 'Tolstoy Lev Nikolaevich'."""
+    wa = norm_text(wanted_author)
+    ca = norm_text(candidate_author)
+    if not wa or not ca:
+        return 0, False
+    if wa in ca or ca in wa:
+        return 70, True
+
+    w_tokens = [t for t in wa.split() if len(t) >= 2 and t not in STOP_WORDS]
+    c_tokens = [t for t in ca.split() if len(t) >= 2 and t not in STOP_WORDS]
+    if not w_tokens or not c_tokens:
+        return 0, False
+
+    exact_hits = 0
+    fuzzy_hits = 0
+    for wt in w_tokens:
+        if any(wt in ct or ct in wt for ct in c_tokens):
+            exact_hits += 1
+        elif any(similarity(wt, ct) >= 0.78 for ct in c_tokens):
+            fuzzy_hits += 1
+
+    total_hits = exact_hits + fuzzy_hits
+    if total_hits == 0:
+        return 0, False
+    if total_hits == len(w_tokens):
+        return (70 if exact_hits == len(w_tokens) else 55), True
+    # Matching surname alone (usually longest token) is still a strong author signal
+    longest = max(w_tokens, key=len)
+    if len(longest) >= 4 and any(longest in ct or similarity(longest, ct) >= 0.8 for ct in c_tokens):
+        return 50, True
+    return total_hits * 10, True
+
+
+def score_candidate(query: BookQuery, candidate: BookCandidate) -> int:
+    """Deterministic relevance score (exact title, fuzzy title, author alignment, wrong-author penalty)."""
+    pt = norm_text(query.title)
+    ct = norm_text(candidate.title)
+
+    title_score = 0
+    if pt and ct:
+        if ct == pt:
+            title_score = 1000
+        elif pt in ct:
+            title_score = 620
+        elif ct in pt and len(ct) >= 4:
+            title_score = 420
+        else:
+            p_words = [w for w in pt.split() if w not in STOP_WORDS]
+            c_words = [w for w in ct.split() if w not in STOP_WORDS]
+            if p_words and c_words:
+                exact_w = sum(1 for w in p_words if w in c_words or any(w in cw for cw in c_words if len(w) >= 4))
+                if exact_w == len(p_words):
+                    title_score = 520
+                else:
+                    title_score = exact_w * 45
+                    # Fuzzy typo recovery via Levenshtein
+                    if title_score < 150:
+                        fuzzy_w = 0
+                        for w in p_words:
+                            if w in c_words or len(w) < 3:
+                                continue
+                            best = max((similarity(w, cw) for cw in c_words), default=0.0)
+                            if best > 0.72:
+                                fuzzy_w += 1
+                        if fuzzy_w > 0:
+                            title_score += 260 * min(fuzzy_w, 2)
+
+    # Also check alt_queries in case user wrote translated or original title
+    if title_score < 600 and ct:
+        for alt in query.alt_queries:
+            na = norm_text(alt)
+            if not na or na == pt:
+                continue
+            if ct == na:
+                title_score = max(title_score, 900)
+            elif na in ct:
+                title_score = max(title_score, 560)
+
+    # Author scoring
+    author_score = 0
+    author_matched = False
+    if query.author.strip():
+        a_score, a_hit = author_match_score(query.author, candidate.author_display)
+        author_score = a_score
+        author_matched = a_hit
+        # Guard against entity confusion (title mistakenly put into author)
+        if not author_matched and pt and norm_text(query.author) == pt:
+            author_matched = True
+        # Wrong-author penalty: suppresses biographies/criticisms about an author
+        if not author_matched and title_score > 15:
+            title_score = 15
+
+    # Series bonus
+    series_score = 0
+    if query.series and candidate.series:
+        qs = norm_text(query.series)
+        cs = norm_text(candidate.series)
+        if qs and cs:
+            if qs == cs:
+                series_score = 60
+            elif qs in cs or cs in qs:
+                series_score = 30
+
+    # Small format bonus (prefer entries with richer ebook formats)
+    fmt_bonus = 5 if any(f.fmt in ("epub", "fb2") for f in candidate.formats) else 0
+
+    return title_score + author_score + series_score + fmt_bonus
+
+
+def candidate_dedup_key(candidate: BookCandidate) -> str:
+    if candidate.id:
+        return f"id:{candidate.id}"
+    surname = norm_text(candidate.author_display).split(" ")[0] if candidate.authors else ""
+    return f"{norm_text(candidate.title)}|{surname}"
+
+
+def rank_candidates(
+    query: BookQuery,
+    candidates: Iterable[BookCandidate],
+    limit: int = 15,
+) -> list[BookCandidate]:
+    """Deduplicate and sort candidates by relevance, then download count / editions."""
+    pool: dict[str, tuple[BookCandidate, int]] = {}
+    for cand in candidates:
+        sc = score_candidate(query, cand)
+        key = candidate_dedup_key(cand)
+        prev = pool.get(key)
+        if prev is None or sc > prev[1]:
+            pool[key] = (cand, sc)
+
+    ranked = sorted(
+        pool.values(),
+        key=lambda pair: (
+            pair[1],
+            pair[0].download_count or 0,
+            pair[0].edition_count or 0,
+            len(pair[0].formats),
+        ),
+        reverse=True,
+    )
+    return [c for c, _ in ranked[:limit]]

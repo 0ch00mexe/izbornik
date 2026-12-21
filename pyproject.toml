@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "izbornik"
+version = "1.1.0"
+description = "Локальная десктоп-утилита для пакетного поиска и загрузки книг из OPDS 1.2 и открытых библиотек"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "PyQt6>=6.6",
+]
+
+[project.scripts]
+izbornik = "izbornik.main:main"
+
+[tool.setuptools.packages.find]
+include = ["izbornik*"]
