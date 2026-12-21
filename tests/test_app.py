@@ -323,6 +323,31 @@ class TestCoreLogic(unittest.TestCase):
         )
         self.assertEqual([c.id for c in rank_candidates(q_pearl, [noise, real_en])], ["pearl"])
 
+        # Whole-word boundary check: 'Traction' must NOT match 'The Maine Attraction'
+        q_traction = BookQuery(
+            raw_line="x",
+            title="Тракшн",
+            author="Гэбриел Вайнберг, Джастин Мэрс",
+            alt_queries=["Traction"],
+        )
+        bad_attraction = BookCandidate(
+            id="att",
+            title="Соблазны на берегу озера [The Maine Attraction]",
+            authors=["Уинстон Энн Мэри"],
+            formats=[FormatLink(fmt="epub", url="https://example.org/a.epub")],
+        )
+        self.assertEqual(rank_candidates(q_traction, [bad_attraction]), [])
+
+        # Zero title overlap must NOT match another book by the same/similar author surname
+        q_other = BookQuery(raw_line="x", title="Очевидно круто", author="Эйприл Данфорд")
+        wrong_danford = BookCandidate(
+            id="dan",
+            title="Смерть в сумасшедшем доме",
+            authors=["Данфорд Кэролайн"],
+            formats=[FormatLink(fmt="epub", url="https://example.org/d.epub")],
+        )
+        self.assertEqual(rank_candidates(q_other, [wrong_danford]), [])
+
     def test_opds_navigation_feed_and_author_fallback(self) -> None:
         root_xml = """<?xml version="1.0" encoding="utf-8"?>
         <feed xmlns="http://www.w3.org/2005/Atom">

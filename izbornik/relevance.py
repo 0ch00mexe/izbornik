@@ -95,6 +95,13 @@ def similarity(a: str, b: str) -> float:
     return 1.0 - (levenshtein(a, b) / max_len) if max_len else 1.0
 
 
+def _contains_phrase(haystack: str, needle: str) -> bool:
+    """Whole-word phrase containment so 'traction' never matches 'attraction'."""
+    if not haystack or not needle:
+        return False
+    return bool(re.search(rf"(?<!\w){re.escape(needle)}(?!\w)", haystack))
+
+
 def extra_query_variants(title: str) -> list[str]:
     """Generate selective fallback query variants (ё->е, collapsed double consonants, short stem)."""
     variants: list[str] = []
@@ -164,14 +171,21 @@ def author_match_score(wanted_author: str, candidate_author: str) -> tuple[int, 
         return 0, False
     if total_hits == len(w_tokens):
         return (70 if exact_hits == len(w_tokens) else 55), True
-    longest = max(w_tokens, key=len)
-    longest_l = translit_to_lat(longest)
-    if len(longest) >= 4 and (
-        any(longest in ct or similarity(longest, ct) >= 0.8 for ct in c_tokens)
-        or any(longest_l in ctl or similarity(longest_l, ctl) >= 0.75 for ctl in c_lat)
-    ):
+    # Any strong surname/token match (>= 4 chars, similarity >= 0.80) counts as a real author match
+    strong_token_hit = False
+    for wt, wtl in zip(w_tokens, w_lat):
+        if len(wt) < 4:
+            continue
+        if any(wt in ct or similarity(wt, ct) >= 0.80 for ct in c_tokens):
+            strong_token_hit = True
+            break
+        if len(wtl) >= 4 and any(wtl in ctl or similarity(wtl, ctl) >= 0.80 for ctl in c_lat):
+            strong_token_hit = True
+            break
+    if strong_token_hit:
         return 50, True
-    return total_hits * 10, True
+    partial = total_hits * 10
+    return partial, partial >= 45
 
 
 def score_candidate(query: BookQuery, candidate: BookCandidate) -> int:
@@ -183,15 +197,19 @@ def score_candidate(query: BookQuery, candidate: BookCandidate) -> int:
     if pt and ct:
         if ct == pt:
             title_score = 1000
-        elif pt in ct:
+        elif _contains_phrase(ct, pt):
             title_score = 620
-        elif ct in pt and len(ct) >= 4:
+        elif _contains_phrase(pt, ct) and len(ct) >= 4:
             title_score = 420
         else:
             p_words = [w for w in pt.split() if w not in STOP_WORDS]
             c_words = [w for w in ct.split() if w not in STOP_WORDS]
             if p_words and c_words:
-                exact_w = sum(1 for w in p_words if w in c_words or any(w in cw for cw in c_words if len(w) >= 4))
+                exact_w = sum(
+                    1
+                    for w in p_words
+                    if w in c_words or (len(w) >= 5 and any(cw.startswith(w[:5]) for cw in c_words))
+                )
                 if exact_w == len(p_words):
                     title_score = 520
                 else:
@@ -200,15 +218,15 @@ def score_candidate(query: BookQuery, candidate: BookCandidate) -> int:
                     if title_score < 150:
                         fuzzy_w = 0
                         for w in p_words:
-                            if w in c_words or len(w) < 3:
+                            if w in c_words or len(w) < 4:
                                 continue
                             best = max((similarity(w, cw) for cw in c_words), default=0.0)
-                            if best > 0.72:
+                            if best > 0.74:
                                 fuzzy_w += 1
                         if fuzzy_w > 0:
                             title_score += 260 * min(fuzzy_w, 2)
 
-    # Also check alt_queries in case user wrote translated or original title (skip tiny generic words)
+    # Also check alt_queries with whole-word boundaries (skip tiny generic words < 5 chars)
     if title_score < 600 and ct:
         for alt in query.alt_queries:
             na = norm_text(alt)
@@ -216,7 +234,7 @@ def score_candidate(query: BookQuery, candidate: BookCandidate) -> int:
                 continue
             if ct == na:
                 title_score = max(title_score, 900)
-            elif na in ct:
+            elif _contains_phrase(ct, na):
                 title_score = max(title_score, 560)
 
     # Author scoring
@@ -229,7 +247,10 @@ def score_candidate(query: BookQuery, candidate: BookCandidate) -> int:
         # Guard against entity confusion (title mistakenly put into author)
         if not author_matched and pt and norm_text(query.author) == pt:
             author_matched = True
-        # Wrong-author penalty: suppresses biographies/criticisms about an author
+        # When a specific book title was requested alongside an author, never accept a book with 0 title overlap
+        if pt and title_score == 0:
+            return 0
+        # Wrong-author penalty: suppresses unrelated books / biographies by other authors
         if not author_matched and title_score > 15:
             title_score = 15
     elif title_score == 0 and query.title.strip():
