@@ -165,7 +165,7 @@ def convert_ebook_if_needed(source_path: Path, target_format: str) -> Optional[P
 
     try:
         proc = subprocess.run(
-            [converter, str(source_path), str(out_path)],
+            [converter, str(source_path.resolve()), str(out_path.resolve())],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=120,

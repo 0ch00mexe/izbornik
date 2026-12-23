@@ -136,21 +136,31 @@ def save_session(
     rows: list[BookRowState],
     path: Path = SESSION_PATH,
 ) -> None:
-    """Atomically write current input list and all row states to disk."""
+    """Atomically write current input list and all row states to disk with 0600 permissions from creation."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     payload = {
         "version": 1,
         "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "raw_text": raw_text,
         "rows": [_row_to_dict(r) for r in rows],
     }
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(encoded)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
 
 
 def load_session(path: Path = SESSION_PATH) -> tuple[str, list[BookRowState]]:

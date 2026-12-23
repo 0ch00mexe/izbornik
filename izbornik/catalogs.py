@@ -106,8 +106,8 @@ def _parse_downloads_from_text(text: str) -> Optional[int]:
 
 
 def _safe_fromstring(xml_text: str) -> ET.Element:
-    """Parse XML safely by rejecting DOCTYPE/ENTITY declarations (blocks XXE & Billion Laughs)."""
-    if _UNSAFE_XML_RE.search(xml_text[:4096]):
+    """Parse XML safely by rejecting DOCTYPE/ENTITY declarations anywhere in the document."""
+    if _UNSAFE_XML_RE.search(xml_text):
         raise ValueError("Отклонён небезопасный XML-документ (обнаружены DOCTYPE/ENTITY)")
     return ET.fromstring(xml_text)
 

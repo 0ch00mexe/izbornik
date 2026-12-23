@@ -232,11 +232,16 @@ class AppConfig:
             os.chmod(CONFIG_DIR, 0o700)
         except OSError:
             pass
-        CONFIG_PATH.write_text(
-            json.dumps(asdict(self), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        data = json.dumps(asdict(self), ensure_ascii=False, indent=2).encode("utf-8")
+        tmp = CONFIG_PATH.with_suffix(".json.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.chmod(CONFIG_PATH, 0o600)
-        except OSError:
-            pass
+            with os.fdopen(fd, "wb") as fp:
+                fp.write(data)
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, CONFIG_PATH)

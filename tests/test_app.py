@@ -89,6 +89,11 @@ class TestCoreLogic(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_opds_feed_full(xxe_xml, base_url="https://lib.example/opds")
 
+        # Padded prolog (> 4 KB) must also be rejected
+        padded_xxe = "<?xml version='1.0'?>\n" + (" " * 5000) + '<!DOCTYPE a [<!ENTITY b "x">]><feed/>'
+        with self.assertRaises(ValueError):
+            parse_opds_feed_full(padded_xxe, base_url="https://lib.example/opds")
+
     def test_security_url_scheme_and_cred_sanitization(self) -> None:
         self.assertEqual(validate_http_url("https://example.org/opds").hostname, "example.org")
         for bad in ("file:///etc/passwd", "javascript:alert(1)", "ftp://example.org/book.epub", "data:text/html,hi"):

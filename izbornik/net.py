@@ -461,88 +461,123 @@ class HttpClient:
         origin_host = validate_http_url(url).hostname
         dl_timeout = max(self.timeout, 60.0)
 
-        try:
-            resp = None
-            key = ("", "", 0)
-            for _ in range(MAX_REDIRECTS + 1):
-                parsed = validate_http_url(current_url)
-                scheme = parsed.scheme.lower()
-                host = parsed.hostname or ""
-                port = parsed.port or (443 if scheme == "https" else 80)
-                key = (scheme, host, port)
-                same_host = host.lower() == (origin_host or "").lower()
-                req_headers = self._build_headers(extra=None, include_basic_auth=same_host, target_scheme=scheme)
-                path = parsed.path or "/"
-                if parsed.query:
-                    path = f"{path}?{parsed.query}"
-                target_path = current_url if (self._proxy_kind == "http" and scheme == "http") else path
+        for dl_attempt in range(2):
+            current_url = url
+            try:
+                resp = None
+                key = ("", "", 0)
+                for _ in range(MAX_REDIRECTS + 1):
+                    parsed = validate_http_url(current_url)
+                    scheme = parsed.scheme.lower()
+                    host = parsed.hostname or ""
+                    port = parsed.port or (443 if scheme == "https" else 80)
+                    key = (scheme, host, port)
+                    same_host = host.lower() == (origin_host or "").lower()
+                    req_headers = self._build_headers(extra=None, include_basic_auth=same_host, target_scheme=scheme)
+                    path = parsed.path or "/"
+                    if parsed.query:
+                        path = f"{path}?{parsed.query}"
+                    target_path = current_url if (self._proxy_kind == "http" and scheme == "http") else path
 
-                conn, _ = self._get_conn(scheme, host, port, dl_timeout)
-                try:
-                    conn.request("GET", target_path, headers=req_headers)
-                    resp = conn.getresponse()
-                except Exception:
+                    for conn_try in range(2):
+                        conn, reused = self._get_conn(scheme, host, port, dl_timeout)
+                        try:
+                            conn.request("GET", target_path, headers=req_headers)
+                            resp = conn.getresponse()
+                            break
+                        except (
+                            http.client.RemoteDisconnected,
+                            http.client.BadStatusLine,
+                            BrokenPipeError,
+                            ConnectionResetError,
+                            TimeoutError,
+                            socket.timeout,
+                        ):
+                            self._drop_conn(key)
+                            if not reused or conn_try == 1:
+                                raise
+                        except Exception:
+                            self._drop_conn(key)
+                            raise
+
+                    assert resp is not None
+                    location = resp.getheader("Location", "") or ""
+                    conn_hdr = (resp.getheader("Connection", "") or "").lower()
+                    if resp.status in REDIRECT_HTTP_CODES and location:
+                        try:
+                            resp.read(4096)
+                        except Exception:
+                            self._drop_conn(key)
+                        if resp.will_close or "close" in conn_hdr:
+                            self._drop_conn(key)
+                        else:
+                            self._touch_conn(key)
+                        next_url = urllib.parse.urljoin(current_url, location.strip())
+                        validate_http_url(next_url)
+                        current_url = next_url
+                        continue
+                    if resp.status >= 400:
+                        self._drop_conn(key)
+                        raise HttpError(resp.status, resp.reason)
+                    break
+                else:
+                    raise RuntimeError(f"Слишком много перенаправлений (> {MAX_REDIRECTS})")
+
+                assert resp is not None
+                total_header = resp.getheader("Content-Length", "") or ""
+                total_size = int(total_header) if total_header.isdigit() else 0
+                if total_size > MAX_DOWNLOAD_BYTES:
                     self._drop_conn(key)
-                    raise
+                    raise RuntimeError(f"Файл слишком большой (> {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB)")
 
-                location = resp.getheader("Location", "") or ""
-                if resp.status in REDIRECT_HTTP_CODES and location:
+                total_written = 0
+                with open(part_path, "wb") as fp:
+                    while True:
+                        if cancel_check and cancel_check():
+                            self._drop_conn(key)
+                            raise InterruptedError("Загрузка отменена пользователем")
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total_written += len(chunk)
+                        if total_written > MAX_DOWNLOAD_BYTES:
+                            self._drop_conn(key)
+                            raise RuntimeError(f"Файл превысил лимит ({MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB)")
+                        fp.write(chunk)
+                        if progress_cb:
+                            progress_cb(total_written, total_size)
+
+                conn_hdr = (resp.getheader("Connection", "") or "").lower()
+                if resp.will_close or "close" in conn_hdr:
+                    self._drop_conn(key)
+                else:
+                    self._touch_conn(key)
+
+                if total_written == 0:
+                    raise RuntimeError("Сервер вернул пустой файл (0 байт)")
+
+                if validator:
+                    ok, reason = validator(part_path, expected_format)
+                    if not ok:
+                        raise RuntimeError(reason)
+
+                part_path.replace(dest_path)
+                return total_written
+            except HttpError as exc:
+                if part_path.exists():
                     try:
-                        resp.read(4096)
-                    except Exception:
-                        self._drop_conn(key)
-                    next_url = urllib.parse.urljoin(current_url, location.strip())
-                    validate_http_url(next_url)
-                    current_url = next_url
+                        part_path.unlink()
+                    except OSError:
+                        pass
+                if exc.status in RETRYABLE_HTTP_CODES and dl_attempt == 0:
+                    time.sleep(1.5)
                     continue
-                if resp.status >= 400:
-                    self._drop_conn(key)
-                    raise HttpError(resp.status, resp.reason)
-                break
-            else:
-                raise RuntimeError(f"Слишком много перенаправлений (> {MAX_REDIRECTS})")
-
-            assert resp is not None
-            total_header = resp.getheader("Content-Length", "") or ""
-            total_size = int(total_header) if total_header.isdigit() else 0
-            if total_size > MAX_DOWNLOAD_BYTES:
-                self._drop_conn(key)
-                raise RuntimeError(f"Файл слишком большой (> {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB)")
-
-            total_written = 0
-            with open(part_path, "wb") as fp:
-                while True:
-                    if cancel_check and cancel_check():
-                        self._drop_conn(key)
-                        raise InterruptedError("Загрузка отменена пользователем")
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    total_written += len(chunk)
-                    if total_written > MAX_DOWNLOAD_BYTES:
-                        self._drop_conn(key)
-                        raise RuntimeError(f"Файл превысил лимит ({MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB)")
-                    fp.write(chunk)
-                    if progress_cb:
-                        progress_cb(total_written, total_size)
-
-            if resp.will_close:
-                self._drop_conn(key)
-
-            if total_written == 0:
-                raise RuntimeError("Сервер вернул пустой файл (0 байт)")
-
-            if validator:
-                ok, reason = validator(part_path, expected_format)
-                if not ok:
-                    raise RuntimeError(reason)
-
-            part_path.replace(dest_path)
-            return total_written
-        except Exception:
-            if part_path.exists():
-                try:
-                    part_path.unlink()
-                except OSError:
-                    pass
-            raise
+                raise
+            except Exception:
+                if part_path.exists():
+                    try:
+                        part_path.unlink()
+                    except OSError:
+                        pass
+                raise
+        raise RuntimeError("Не удалось загрузить файл")
